@@ -418,6 +418,39 @@ pub fn cluster_emeans(
     cluster_emeans_tuned(sample, n, k, dim, t, b, alpha0, seed)
 }
 
+/// [`cluster_emeans`] that stops early when `should_stop` returns `true`.
+///
+/// `should_stop` is polled once per batch (a batch is the unit of work, so
+/// cancel latency is one batch's assignment).  It must be cheap, must not
+/// panic or unwind, and must be safe to call from whichever thread runs
+/// the training (the caller may run it inside a rayon pool).  Returns
+/// `None` when it stopped, so the caller can raise its own error on its
+/// own thread.  When `should_stop` never fires the result is identical to
+/// [`cluster_emeans`], bit for bit.
+pub fn cluster_emeans_cancellable(
+    sample: &[f32],
+    n: usize,
+    k: usize,
+    dim: usize,
+    epochs: usize,
+    seed: u64,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> Option<ClusterResult> {
+    assert!(k >= 1, "cluster_emeans: k must be >= 1");
+    assert!(dim >= 1, "cluster_emeans: dim must be >= 1");
+    debug_assert_eq!(sample.len(), n * dim);
+    if n == 0 {
+        return Some(ClusterResult {
+            centroids: vec![0.0f32; k * dim],
+            steps: 0,
+        });
+    }
+    let t = epochs.max(1);
+    let b = emeans_batch_size(n, k, t).min(n);
+    let alpha0 = emeans_alpha0(n, k, t, b) as f64;
+    emeans_core(sample, n, k, dim, t, b, alpha0, seed, should_stop)
+}
+
 /// e-means with the batch size `B` and peak step `alpha0` supplied
 /// directly, bypassing the scaling laws. Used by tests and by callers
 /// that want to override the automatic tuning. All other behaviour
@@ -433,13 +466,31 @@ pub fn cluster_emeans_tuned(
     alpha0: f64,
     seed: u64,
 ) -> ClusterResult {
+    emeans_core(sample, n, k, dim, epochs, b, alpha0, seed, &|| false)
+        .expect("a stop predicate that never fires cannot stop the run")
+}
+
+/// The e-means loop shared by [`cluster_emeans_tuned`] and
+/// [`cluster_emeans_cancellable`]: `None` iff `should_stop` fired.
+#[allow(clippy::too_many_arguments)]
+fn emeans_core(
+    sample: &[f32],
+    n: usize,
+    k: usize,
+    dim: usize,
+    epochs: usize,
+    b: usize,
+    alpha0: f64,
+    seed: u64,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> Option<ClusterResult> {
     assert!(k >= 1 && dim >= 1);
     debug_assert_eq!(sample.len(), n * dim);
     if n == 0 {
-        return ClusterResult {
+        return Some(ClusterResult {
             centroids: vec![0.0f32; k * dim],
             steps: 0,
-        };
+        });
     }
     let b = b.clamp(1, n);
     let t = epochs.max(1);
@@ -495,6 +546,9 @@ pub fn cluster_emeans_tuned(
         let is_last_epoch = epoch == t - 1;
         let mut off = 0usize;
         while off < n {
+            if should_stop() {
+                return None;
+            }
             let bs = b.min(n - off);
             // Current centroids drive this batch's assignment.
             materialize(&counts, &sums, &mut centroids);
@@ -588,10 +642,10 @@ pub fn cluster_emeans_tuned(
         }
     }
 
-    ClusterResult {
+    Some(ClusterResult {
         centroids,
         steps: total_batches,
-    }
+    })
 }
 
 /// In-place deterministic Fisher-Yates shuffle over `rng`.
@@ -682,6 +736,23 @@ mod tests {
         let a = p1.install(run);
         let b = p8.install(run);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn emeans_cancellable_matches_uncancelled_and_stops_early() {
+        let (s, n) = make_blobs(4, 300, 8, 40.0);
+        let full = cluster_emeans(&s, n, 4, 8, 4, 7).centroids;
+        let never = cluster_emeans_cancellable(&s, n, 4, 8, 4, 7, &|| false)
+            .expect("a predicate that never fires must not stop the run");
+        assert_eq!(
+            never.centroids, full,
+            "no stop requested: bit-identical result"
+        );
+        // Stop on the third poll: the run returns None without finishing.
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2;
+        assert!(cluster_emeans_cancellable(&s, n, 4, 8, 4, 7, &stop).is_none());
+        assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 
     #[test]

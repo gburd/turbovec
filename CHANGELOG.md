@@ -28,6 +28,14 @@ appears under each surface it touches.
   mixtures at IVF-coarse scale (n=100k-205k, k=256-1024, d=32-128):
   e-means at 4 epochs is 4.5-5.3x faster than Lloyd-at-25-iterations,
   at equal or lower loss in most configurations.
+- **`cluster::cluster_emeans_cancellable`.**  `cluster_emeans` with a
+  caller-supplied stop predicate polled once per mini-batch; it returns
+  `None` once the predicate fires, so a host (pg_turbovec's `CREATE INDEX`)
+  can abandon a long training run promptly and raise its own error on its
+  own thread.  The predicate must not panic or unwind and must be callable
+  from any thread.  With a predicate that never fires the centroids are
+  bit-identical to `cluster_emeans` (pinned by
+  `emeans_cancellable_matches_uncancelled_and_stops_early`).
 
 
 ## turbovec 1.1.2 (Python package) + turbovec 1.1.2 (Rust crate) — 2026-10-06
