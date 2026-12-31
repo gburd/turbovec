@@ -326,13 +326,6 @@ const MIN_TILE_BLOCKS_X86: usize = MIN_TILE_BLOCKS * 3;
 // finer split costs the same as it always did while the scan got 2.5x
 // cheaper. See H69.
 
-/// Rescan a full top-k heap for its minimum. Ties on score resolve to
-/// the LARGEST index — the eviction victim among tied minima — so that
-/// sequential scans keep the lowest-index members of any tied cohort,
-/// matching the block-parallel paths' index-ascending merges. This is
-/// what makes top-k results identical across the batch, scalar, and
-/// parallel single-query paths even for bitwise-tied scores (duplicate
-/// vectors).
 /// H99 marker in a heap's min-index slot: the arrays are a buffered
 /// collector, not a top-k heap. Lanes above the threshold are appended; at
 /// capacity `k` the best `k / 2` are kept and the threshold rises to the
@@ -368,21 +361,64 @@ fn compact_half(hs: &mut [f32], hi: &mut [u64], k: usize) -> f32 {
     pairs[keep - 1].0
 }
 
+/// True when `(s, i)` is evicted before `(t, j)`: the lower score goes first,
+/// and among equal scores the LARGER index, so that a scan keeps the
+/// lowest-index members of a tied cohort whatever order it visits them in.
+/// This matches the index-ascending merges of the block-parallel paths, and
+/// is what makes top-k results identical across the batch, scalar, and
+/// parallel single-query paths even for bitwise-tied scores (duplicate
+/// vectors).
 #[inline(always)]
-fn rescan_min(hs: &[f32], hi: &[u64], k: usize) -> (f32, usize) {
-    let mut mi = 0usize;
-    for h in 1..k {
-        if hs[h] < hs[mi] || (hs[h] == hs[mi] && hi[h] > hi[mi]) {
-            mi = h;
-        }
-    }
-    (hs[mi], mi)
+fn evicts_first(s: f32, i: u64, t: f32, j: u64) -> bool {
+    s < t || (s == t && i > j)
 }
+
+/// Move entry `at` of the binary heap `(hs, hi)[..k]` down to its place.
+#[inline(always)]
+fn sift_down(hs: &mut [f32], hi: &mut [u64], k: usize, mut at: usize) {
+    let (hs, hi) = (&mut hs[..k], &mut hi[..k]);
+    let (s, i) = (hs[at], hi[at]);
+    loop {
+        let mut child = 2 * at + 1;
+        if child >= k {
+            break;
+        }
+        if child + 1 < k && evicts_first(hs[child + 1], hi[child + 1], hs[child], hi[child]) {
+            child += 1;
+        }
+        if !evicts_first(hs[child], hi[child], s, i) {
+            break;
+        }
+        hs[at] = hs[child];
+        hi[at] = hi[child];
+        at = child;
+    }
+    hs[at] = s;
+    hi[at] = i;
+}
+
+/// Turn `k` collected entries into a heap with the next one to evict at the
+/// root.  Returns the root's score and position.
+#[inline(never)]
+fn heap_build(hs: &mut [f32], hi: &mut [u64], k: usize) -> (f32, usize) {
+    for at in (0..k / 2).rev() {
+        sift_down(hs, hi, k, at);
+    }
+    (hs[0], 0)
+}
+
+/// Restore the heap after its root was overwritten.  Returns the new root's
+/// score and position.
+#[inline(always)]
+fn heap_replaced(hs: &mut [f32], hi: &mut [u64], k: usize) -> (f32, usize) {
+    sift_down(hs, hi, k, 0);
+    (hs[0], 0)
+}
+
 /// Upper bound on block-range tiles for a given `k`.
 ///
 /// Splitting the block axis duplicates the per-query top-k: each range
-/// keeps its own `k`-entry heap (every replacement an O(k)
-/// [`rescan_min`]) and the cross-range merge then sorts `n_ranges * k`
+/// keeps its own `k`-entry heap and the cross-range merge then sorts `n_ranges * k`
 /// candidates. That cost grows with `k`, while the load-balancing
 /// benefit of tiling does not — so past some point splitting is a net
 /// loss. Bound the split by how many vectors each range would still
@@ -943,14 +979,14 @@ unsafe fn search_multi_query_avx2(
                         hi[*sz] = (base_vec + lane) as u64;
                         *sz += 1;
                         if *sz == k {
-                            let (m, mi) = rescan_min(hs, hi, k);
+                            let (m, mi) = heap_build(hs, hi, k);
                             *hmin = m;
                             *hmi = mi;
                         }
                     } else if score > *hmin {
                         hs[*hmi] = score;
                         hi[*hmi] = (base_vec + lane) as u64;
-                        let (m, mi) = rescan_min(hs, hi, k);
+                        let (m, mi) = heap_replaced(hs, hi, k);
                         *hmin = m;
                         *hmi = mi;
                     }
@@ -973,7 +1009,7 @@ unsafe fn search_multi_query_avx2(
                         if score > *hmin {
                             hs[*hmi] = score;
                             hi[*hmi] = (base_vec + lane) as u64;
-                            let (m, mi) = rescan_min(hs, hi, k);
+                            let (m, mi) = heap_replaced(hs, hi, k);
                             *hmin = m;
                             *hmi = mi;
                         }
@@ -2032,7 +2068,7 @@ unsafe fn avx2_post_flush_heap_update(
                 if score > *hmin {
                     hs[*hmi] = score;
                     hi[*hmi] = (base_vec + lane) as u64;
-                    let (m, mi) = rescan_min(hs, hi, k);
+                    let (m, mi) = heap_replaced(hs, hi, k);
                     *hmin = m;
                     *hmi = mi;
                 }
@@ -2068,14 +2104,14 @@ unsafe fn avx2_post_flush_heap_update(
                 hi[*sz] = (base_vec + lane) as u64;
                 *sz += 1;
                 if *sz == k {
-                    let (m, mi) = rescan_min(hs, hi, k);
+                    let (m, mi) = heap_build(hs, hi, k);
                     *hmin = m;
                     *hmi = mi;
                 }
             } else if score > *hmin {
                 hs[*hmi] = score;
                 hi[*hmi] = (base_vec + lane) as u64;
-                let (m, mi) = rescan_min(hs, hi, k);
+                let (m, mi) = heap_replaced(hs, hi, k);
                 *hmin = m;
                 *hmi = mi;
             }
@@ -2098,7 +2134,7 @@ unsafe fn avx2_post_flush_heap_update(
                 if score > *hmin {
                     hs[*hmi] = score;
                     hi[*hmi] = (base_vec + lane) as u64;
-                    let (m, mi) = rescan_min(hs, hi, k);
+                    let (m, mi) = heap_replaced(hs, hi, k);
                     *hmin = m;
                     *hmi = mi;
                 }
@@ -2244,7 +2280,7 @@ unsafe fn avx512_post_flush_heap_update(
                 if score > *hmin {
                     hs[*hmi] = score;
                     hi[*hmi] = (base_vec + lane) as u64;
-                    let (m2, mi) = rescan_min(hs, hi, k);
+                    let (m2, mi) = heap_replaced(hs, hi, k);
                     *hmin = m2;
                     *hmi = mi;
                 }
@@ -3154,7 +3190,7 @@ unsafe fn score_block_permute_dot_neon<const NQ: usize>(
 
 /// Fold one scored block into a query's running top-k — the ARM analogue
 /// of the x86 post-flush heap update. Insertion order is lane-ascending
-/// within block-ascending visits, so together with [`rescan_min`]'s
+/// within block-ascending visits, so together with [`evicts_first`]'s
 /// evict-largest-index tie-break the results are identical to a flat
 /// index-order scan of a fully materialized score row.
 ///
@@ -3244,14 +3280,14 @@ unsafe fn neon_block_topk_update(
             hi[*sz] = (base_vec + lane) as u64;
             *sz += 1;
             if *sz == k {
-                let (m, mi) = rescan_min(hs, hi, k);
+                let (m, mi) = heap_build(hs, hi, k);
                 *hmin = m;
                 *hmi = mi;
             }
         } else if s > *hmin {
             hs[*hmi] = s;
             hi[*hmi] = (base_vec + lane) as u64;
-            let (m, mi) = rescan_min(hs, hi, k);
+            let (m, mi) = heap_replaced(hs, hi, k);
             *hmin = m;
             *hmi = mi;
         }
@@ -3896,14 +3932,14 @@ fn score_query_into_heap(
                 heap_i[*heap_sz] = vi as u64;
                 *heap_sz += 1;
                 if *heap_sz == k {
-                    let (m, mi) = rescan_min(heap_s, heap_i, k);
+                    let (m, mi) = heap_build(heap_s, heap_i, k);
                     *heap_min = m;
                     *heap_mi = mi;
                 }
             } else if score > *heap_min {
                 heap_s[*heap_mi] = score;
                 heap_i[*heap_mi] = vi as u64;
-                let (m, mi) = rescan_min(heap_s, heap_i, k);
+                let (m, mi) = heap_replaced(heap_s, heap_i, k);
                 *heap_min = m;
                 *heap_mi = mi;
             }
@@ -5780,9 +5816,10 @@ fn scan_with_luts(
         buffered: bool,
         heap_min0: f32,
     ) -> Vec<(f32, u64)> {
-        let mut heap: Vec<(f32, u64)> = Vec::with_capacity(k);
+        // The collector of a buffered scan, and the top-k heap of any other.
+        let mut heap: Vec<(f32, u64)> = Vec::with_capacity(if buffered { k } else { 0 });
+        let (mut hs, mut hi) = (Vec::<f32>::new(), Vec::<u64>::new());
         let mut heap_min = heap_min0;
-        let mut heap_mi = 0usize;
         // One row, so the single-query and 4-query permute-dot kernels can
         // share a signature.
         let mut out = [[0.0f32; BLOCK]; 1];
@@ -5893,7 +5930,7 @@ fn scan_with_luts(
             // masked or not. Padding lanes hold NEG_INFINITY (the kernels
             // guarantee it), and reading them could only raise the max,
             // which makes the prune fire less often — never more.
-            if heap.len() >= k {
+            if hs.len() >= k {
                 // Offsets are written out as constants rather than as
                 // `p.add(i * 4)` in a loop. This body is
                 // `cfg(target_arch = "aarch64")`, so on the x86 mutation
@@ -5931,31 +5968,21 @@ fn scan_with_luts(
                 if MASKED && !mask_allows(mask.expect("MASKED implies a mask"), base + lane) {
                     continue;
                 }
-                if heap.len() < k {
-                    heap.push((s, (base + lane) as u64));
-                    if heap.len() == k {
-                        heap_mi = 0;
-                        for (h, &(hs, hix)) in heap.iter().enumerate().skip(1) {
-                            if hs < heap[heap_mi].0
-                                || (hs == heap[heap_mi].0 && hix > heap[heap_mi].1)
-                            {
-                                heap_mi = h;
-                            }
-                        }
-                        heap_min = heap[heap_mi].0;
+                if hs.len() < k {
+                    hs.push(s);
+                    hi.push((base + lane) as u64);
+                    if hs.len() == k {
+                        heap_min = heap_build(&mut hs, &mut hi, k).0;
                     }
                 } else if s > heap_min {
-                    heap[heap_mi] = (s, (base + lane) as u64);
-                    heap_mi = 0;
-                    for (h, &(hs, hix)) in heap.iter().enumerate().skip(1) {
-                        if hs < heap[heap_mi].0 || (hs == heap[heap_mi].0 && hix > heap[heap_mi].1)
-                        {
-                            heap_mi = h;
-                        }
-                    }
-                    heap_min = heap[heap_mi].0;
+                    hs[0] = s;
+                    hi[0] = (base + lane) as u64;
+                    heap_min = heap_replaced(&mut hs, &mut hi, k).0;
                 }
             }
+        }
+        if !buffered {
+            heap.extend(hs.into_iter().zip(hi));
         }
         heap
     }
@@ -7019,6 +7046,44 @@ fn scan_with_luts(
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    /// The top-k heap keeps what a full sort would, ties by lowest index, in
+    /// whatever order the rows arrive.
+    #[test]
+    fn heap_keeps_the_sorted_top_k() {
+        let mut x = 0x9E37_79B9u32;
+        for k in [1usize, 2, 3, 8, 33, 500] {
+            for distinct in [3u32, 1000, u32::MAX] {
+                let rows: Vec<(f32, u64)> = (0..2000u64)
+                    .map(|i| {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        ((x % distinct) as f32, (i * 7919) % 2000)
+                    })
+                    .collect();
+                let mut hs: Vec<f32> = rows[..k].iter().map(|r| r.0).collect();
+                let mut hi: Vec<u64> = rows[..k].iter().map(|r| r.1).collect();
+                heap_build(&mut hs, &mut hi, k);
+                for &(s, i) in &rows[k..] {
+                    if evicts_first(hs[0], hi[0], s, i) {
+                        hs[0] = s;
+                        hi[0] = i;
+                        heap_replaced(&mut hs, &mut hi, k);
+                    }
+                }
+                let by_rank = |a: &(f32, u64), b: &(f32, u64)| {
+                    b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1))
+                };
+                let mut got: Vec<(f32, u64)> = hs.into_iter().zip(hi).collect();
+                got.sort_unstable_by(by_rank);
+                let mut want = rows;
+                want.sort_unstable_by(by_rank);
+                want.truncate(k);
+                assert_eq!(got, want, "k={k} distinct={distinct}");
+            }
+        }
+    }
 
     /// The staged search's stage widths, pinned at the k values the
     /// benchmark cells and #562's recall runs use. Each was chosen against

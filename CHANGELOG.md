@@ -11,6 +11,13 @@ appears under each surface it touches.
 
 ## [Unreleased]
 
+### Changed (Rust crate)
+
+- **A search that asks for many candidates no longer slows down with their
+  number.**  The top-k list was scanned for its minimum after every
+  insertion, so a masked search at `k` = 500 spent half its time there.  It
+  is now a binary heap.  Results are the same, ties included.
+
 ### Added (Rust crate)
 
 - **`cluster` module: deterministic Euclidean k-means (Lloyd + e-means).**
