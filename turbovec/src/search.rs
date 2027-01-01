@@ -1765,8 +1765,9 @@ unsafe fn search_single_query_vnni_blk2(
 /// constant, the loop unrolls, and the accumulators stay in `zmm`. See H34.
 ///
 /// Callers pass a batch padded to `NQ` and the real count in `nq`; the
-/// padding lanes are scored and discarded, which costs nothing measurable
-/// (the epilogue is ~2% of runtime) and keeps the hot loop branch-free.
+/// padding lanes are scored and discarded, which keeps the hot loop
+/// branch-free.  Each costs a full dot product per vector, so callers pick
+/// the narrowest `NQ` that fits.
 ///
 /// See P18 in `benchmarks/hillclimb/LOG_search.md`.
 /// Whether this core has GFNI, cached after the first probe.
@@ -3338,7 +3339,10 @@ impl AlignedBytes {
 /// Per-query nibble LUTs for NEON scoring (works for 2-bit and 4-bit).
 
 pub(crate) struct QueryNeonLut {
-    pub(crate) uint8_luts: Vec<u8>,  // n_byte_groups * 32 bytes: [hi_16 | lo_16] per group
+    /// n_byte_groups * 32 bytes: [hi_16 | lo_16] per group.  Empty, with `scale`
+    /// and `bias` unset, when the permute-dot kernel serves the scan: the
+    /// kernels that read it do so without bounds checks, so look at `pd` first.
+    pub(crate) uint8_luts: Vec<u8>,
     /// H72: the 2-bit SMMLA operand set (aarch64, vm8 layout at 2 bits).
     /// `None` unless this index is in that layout; the nq=1 path never reads
     /// it, so the single-query LUT kernel is unaffected by its presence.

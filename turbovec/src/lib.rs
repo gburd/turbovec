@@ -3646,6 +3646,9 @@ mod x86_scalar_fallback_tests {
             let scalar_sets = topk_sets(&scalar.indices, nq, scalar.k);
 
             if bits == 4 && crate::pack::vector_major_for(bits, dim / (8 / bits)) {
+                // The two round differently, so equal scores mean that the
+                // fallback was not entered.
+                assert_ne!(simd.scores, scalar.scores, "the scalar fallback did not run");
                 // Here the SIMD path is the permute-dot kernel, which
                 // quantizes the query and the codebook separately to int8 and
                 // accumulates their products exactly in i32, where the scalar
