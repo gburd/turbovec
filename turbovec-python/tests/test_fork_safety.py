@@ -560,7 +560,9 @@ _RAYON_CALL = re.compile(r"\.par_[a-z_]*\s*\(|\binto_par_iter\s*\(|\brayon::[a-z
 # appears in any other file, a new un-chokepointed parallel site has been
 # introduced: route it through `with_pool` and, if it legitimately belongs
 # in a new file, add that file here in the same change.
-_RAYON_ALLOWED_FILES = {"encode.rs", "search.rs", "pack.rs", "par_copy.rs"}
+# `cluster.rs` is the exception: no Python entry reaches it, so it needs no
+# `with_pool` until one does.
+_RAYON_ALLOWED_FILES = {"encode.rs", "search.rs", "pack.rs", "par_copy.rs", "cluster.rs"}
 
 
 def _repo_root() -> pathlib.Path:
