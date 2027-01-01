@@ -16,9 +16,11 @@ appears under each surface it touches.
 - **On aarch64, one query of an index with 32,768 or more rows found fewer of
   the best rows than the same query in a batch.**  A lone query ranked its
   shortlist with tables rounded to 32 steps instead of 128.  It now reads the
-  tables of a batch, through a kernel that stays exact with them, and returns the
-  rows of a batch.  On 1M vectors of 768 dimensions at 4 bits and `k` = 128, it
+  tables of a batch, through a kernel that stays exact with them, and on one
+  thread returns the rows of a batch.  On 1M vectors of 768 dimensions at 4 bits and `k` = 128, it
   missed 1.19 % of what a scan of the whole index finds, and now misses 0.71 %.
+  An index of fewer than 200,000 rows takes up to 9 % longer to search, and one of
+  400,000 or more takes no longer.
   By Kristian Rickert, from `ai-pipestream/turbovec`.
 
 ### Changed (Rust crate)

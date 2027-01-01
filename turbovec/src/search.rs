@@ -5455,7 +5455,8 @@ pub(crate) fn build_sign_lut(q_rot_row: &[f32], m: f32, dim: usize) -> QueryNeon
         }
     }
     // One query and a batch read the same tables, on every architecture, so
-    // they shortlist and rank the same candidates.
+    // on one thread they shortlist and rank the same candidates. With more,
+    // each range of a lone query keeps its own shortlist.
     let max_lut = 127.0f32;
     let scale = if max_span > 0.0 { max_span / max_lut } else { 1.0 };
     let (scale, inv_scale) = if scale >= f32::MIN_POSITIVE { (scale, 1.0 / scale) } else { (1.0, 1.0) };
