@@ -13,6 +13,13 @@ appears under each surface it touches.
 
 ### Changed (Rust crate)
 
+- **A 4-bit search with one query, or a few, over a small index is faster.**
+  The last batch of queries runs at its own width instead of being padded to
+  eight, and a query no longer builds the nibble tables that the permute-dot
+  kernel does not read.  One query over 4,000 vectors of 768 dimensions takes
+  44 us instead of 118 on x86 with AVX-512 VBMI and VNNI, and 62 us instead of
+  89 on aarch64.  Results are bit-identical.  Adapted from two commits on
+  the unmerged branch `feat/ivf-residual`.
 - **A search that asks for many candidates no longer slows down with their
   number.**  The top-k list was scanned for its minimum after every
   insertion, so a masked search at `k` = 500 spent half its time there.  It

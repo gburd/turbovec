@@ -4053,12 +4053,36 @@ pub(crate) fn search(
     let (q_for_lut, bias_corrs) =
         calibrate_queries(&q_rot, tqplus_shift, tqplus_scale, nq, dim);
 
+    // Where the permute-dot kernel serves 4-bit codes, its weights are all a
+    // scan reads, masked or not: the nibble tables would be most of the
+    // preparation, for nothing.  Only the scalar fallback, which a test can
+    // force, reads them in this layout.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    let scalar_forced = FORCE_SCALAR_FALLBACK.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(all(test, target_arch = "x86_64")))]
+    let scalar_forced = false;
+    let pd_only =
+        bits == 4 && crate::pack::vector_major_for(bits, n_byte_groups) && !scalar_forced;
+
     // Build LUTs in parallel; fold the TQ+ bias correction into each lut's
     // bias so the kernel doesn't need to know TQ+ exists.
     let build_exact_luts = || -> Vec<QueryNeonLut> {
         per_query(nq, |qi| {
             let row = &q_for_lut[qi * dim..(qi + 1) * dim];
-            let mut lut = build_query_lut(row, centroids, bits, dim, planes.is_none());
+            let mut lut = if pd_only {
+                QueryNeonLut {
+                    uint8_luts: Vec::new(),
+                    #[cfg(target_arch = "x86_64")]
+                    split: AlignedBytes::default(),
+                    #[cfg(target_arch = "aarch64")]
+                    pd2: None,
+                    pd: Some(build_permute_dot(row, centroids, dim)),
+                    scale: 0.0,
+                    bias: 0.0,
+                }
+            } else {
+                build_query_lut(row, centroids, bits, dim, planes.is_none())
+            };
             lut.bias += bias_corrs[qi];
             if let Some(pd) = lut.pd.as_mut() {
                 // The permute-dot kernel carries its own scale/bias, so the
@@ -6757,9 +6781,11 @@ fn scan_with_luts(
                 let mut heap_min_idxs =
                     vec![if buffered { HEAP_BUFFERED } else { 0usize }; batch_nq];
 
+                // No tables to read means the flag was set after `search` chose
+                // to build none.
                 #[cfg(test)]
-                let force_scalar =
-                    FORCE_SCALAR_FALLBACK.load(std::sync::atomic::Ordering::Relaxed);
+                let force_scalar = !lut_refs[0].is_empty()
+                    && FORCE_SCALAR_FALLBACK.load(std::sync::atomic::Ordering::Relaxed);
                 #[cfg(not(test))]
                 let force_scalar = false;
 
@@ -6810,10 +6836,19 @@ fn scan_with_luts(
                                 }
                             }};
                         }
-                        if nq_batch == 10 {
+                        // The last batch runs at its own width: a padded
+                        // lane costs a full dot product per vector, seven of
+                        // them for a lone query.
+                        if batch_nq > 8 {
                             pd_dispatch!(10)
-                        } else {
+                        } else if batch_nq > 4 {
                             pd_dispatch!(8)
+                        } else if batch_nq > 2 {
+                            pd_dispatch!(4)
+                        } else if batch_nq == 2 {
+                            pd_dispatch!(2)
+                        } else {
+                            pd_dispatch!(1)
                         }
                     } else if !force_scalar && !query_luts[pad_qi].split.is_empty() {
                         // Vector-major layout in memory: only this kernel can

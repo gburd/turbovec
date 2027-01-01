@@ -1664,3 +1664,48 @@ mod tight_buffer_growth {
         );
     }
 }
+
+/// A query's results must not depend on the queries it is batched with: the
+/// last batch of a search runs at its own width, and every width is a separate
+/// instantiation of the kernel.
+mod batch_width {
+    use crate::TurboQuantIndex;
+    use rand::{Rng, SeedableRng};
+
+    #[test]
+    fn every_batch_width_scores_like_a_lone_query() {
+        let _simd = crate::search::SCALAR_FALLBACK_GATE.read().unwrap_or_else(|e| e.into_inner());
+        let (dim, n, k) = (64, 1_000, 20);
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(5);
+        let mut rows = |n: usize| -> Vec<f32> {
+            (0..n * dim).map(|_| rng.gen_range(-1.0..1.0)).collect()
+        };
+        let (data, queries) = (rows(n), rows(21));
+        let mask: Vec<bool> = (0..n).map(|i| i % 3 == 0).collect();
+        // One thread also allows batches of ten.
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            for bits in [2, 3, 4] {
+                let mut index = TurboQuantIndex::new(dim, bits).unwrap();
+                index.add(&data);
+                for mask in [None, Some(mask.as_slice())] {
+                    let search = |q: &[f32]| {
+                        let r = pool.install(|| index.search_with_mask(q, k, mask));
+                        let scores: Vec<u32> = r.scores.iter().map(|s| s.to_bits()).collect();
+                        (scores, r.indices)
+                    };
+                    let alone: Vec<_> = queries.chunks(dim).map(search).collect();
+                    for nq in 1..=21 {
+                        let (scores, ids) = search(&queries[..nq * dim]);
+                        for (q, (s, i)) in alone[..nq].iter().enumerate() {
+                            let at = q * k..(q + 1) * k;
+                            let what = format!("{threads} threads, {bits} bits, query {q} of {nq}");
+                            assert_eq!(ids[at.clone()], i[..], "ids: {what}");
+                            assert_eq!(scores[at], s[..], "scores: {what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
