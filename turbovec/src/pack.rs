@@ -63,18 +63,11 @@ macro_rules! pack_blocked_native {
 // backend). Upstream 1.0.0 has this `pub(crate)`; this is the sole
 // fork delta vs stock turbovec 1.0.0. Signature unchanged.
 //
-// pg_turbovec fork carry #3 (parallel cold-open repack): the body now
-// splits the block space into block-aligned ranges and repacks them in
-// parallel via [`repack_block_range`], concatenating the results.
-// Because block `i`'s output occupies exactly the disjoint byte range
-// `[i * n_byte_groups * BLOCK, (i+1) * n_byte_groups * BLOCK)` and
-// depends only on rows `[i*BLOCK, (i+1)*BLOCK)`, the concatenation is
-// BYTE-IDENTICAL to the serial repack (pinned by
-// `parallel_repack_is_byte_identical_to_serial`). This is a speed
-// change only — every pg_turbovec backend pays this repack once at cold
-// index-open, and it dominated the measured cold-scan latency
-// (`pg_turbovec benches/results/rebench_20260925/`, item 2). Serial
-// below a threshold where thread-spawn overhead dominates.
+// pg_turbovec fork carries #3 and #12: whole blocks are repacked in parallel,
+// each straight from its packed rows.  Every pg_turbovec backend does this when
+// it opens an index, and an out-of-core scan does it for the cells it probes, on
+// every query.  The bytes are those of a serial extract and pack, pinned by
+// `parallel_repack_is_byte_identical_to_serial`.
 pub fn repack(
     packed_codes: &[u8],
     n_vectors: usize,
@@ -92,35 +85,117 @@ pub fn repack(
     // scheduling while giving rayon plenty to balance across cores.
     const BLOCKS_PER_TASK: usize = 64;
 
+    let mut blocked = vec![0u8; blocked_size];
+    let bytes_per_row = bits * (dim / 8);
+    let packed_codes = &packed_codes[..n_vectors * bytes_per_row];
     if blocked_size < PAR_THRESHOLD_BYTES || n_blocks <= 1 {
-        // Step 1: extract packed nibble bytes per vector per group.
-        let codes_flat = extract_codes_flat(packed_codes, n_vectors, bits, dim);
-        // Step 2: pack into platform-specific layout.
-        let blocked = pack_blocked_native!(
-            n_vectors, n_blocks, bits, n_byte_groups, blocked_size, &codes_flat);
+        repack_rows(packed_codes, bits, dim, &mut blocked);
         return (blocked, n_blocks);
     }
 
-    let bytes_per_block = n_byte_groups * BLOCK;
-    let n_tasks = n_blocks.div_ceil(BLOCKS_PER_TASK);
-    let mut blocked = vec![0u8; blocked_size];
-    // Each output chunk is exactly BLOCKS_PER_TASK blocks (the last is
-    // shorter). `repack_block_range` produces bytes identical to the full
-    // repack for its range, so writing each range into its slot yields the
-    // serial result exactly.
+    // A block's bytes depend only on its own rows, so whole blocks can be
+    // written in any order.
     blocked
-        .par_chunks_mut(BLOCKS_PER_TASK * bytes_per_block)
-        .enumerate()
-        .for_each(|(task, out)| {
-            let block_start = task * BLOCKS_PER_TASK;
-            let block_end = ((task + 1) * BLOCKS_PER_TASK).min(n_blocks);
-            debug_assert!(task < n_tasks);
-            let part = repack_block_range(
-                packed_codes, n_vectors, bits, dim, block_start, block_end);
-            debug_assert_eq!(part.len(), out.len(), "repack task {task} size mismatch");
-            out.copy_from_slice(&part);
-        });
+        .par_chunks_mut(BLOCKS_PER_TASK * n_byte_groups * BLOCK)
+        .zip(packed_codes.par_chunks(BLOCKS_PER_TASK * BLOCK * bytes_per_row))
+        .for_each(|(out, rows)| repack_rows(rows, bits, dim, out));
     (blocked, n_blocks)
+}
+
+/// Write packed bit-plane rows into `out`, the zeroed native blocks that hold
+/// them, starting at a block boundary.
+fn repack_rows(packed_rows: &[u8], bits: usize, dim: usize, out: &mut [u8]) {
+    match bits {
+        2 => repack_rows_of::<2, 2>(packed_rows, dim, out),
+        3 => repack_rows_of::<3, 4>(packed_rows, dim, out),
+        _ => repack_rows_of::<4, 4>(packed_rows, dim, out),
+    }
+}
+
+/// [`repack_rows`] at one width: eight dimensions of a row are a byte of each of
+/// its `BITS` planes, and `BYTES` consecutive code bytes.
+fn repack_rows_of<const BITS: usize, const BYTES: usize>(
+    packed_rows: &[u8],
+    dim: usize,
+    out: &mut [u8],
+) {
+    let n_byte_groups = dim / 8 * BYTES;
+    if vm8_for(BITS, n_byte_groups) {
+        repack_rows_vector_major::<BITS, BYTES>(packed_rows, dim, 8, out);
+    } else if vector_major_for(BITS, n_byte_groups) {
+        repack_rows_vector_major::<BITS, BYTES>(packed_rows, dim, 4, out);
+    } else {
+        repack_rows_sequential::<BITS, BYTES>(packed_rows, dim, out);
+        if let Some(to_native) = native_transform(BITS, n_byte_groups) {
+            to_native(out);
+        }
+    }
+}
+
+/// [`repack_rows`] for the sequential layout: a code byte of each of a block's
+/// vectors, then the next code byte of each.
+fn repack_rows_sequential<const BITS: usize, const BYTES: usize>(
+    packed_rows: &[u8],
+    dim: usize,
+    out: &mut [u8],
+) {
+    let chunks = dim / 8;
+    let lut = extract_lut(BITS);
+    for (rows, block) in packed_rows
+        .chunks(BLOCK * BITS * chunks)
+        .zip(out.chunks_exact_mut(chunks * BYTES * BLOCK))
+    {
+        for (c, groups) in block.chunks_exact_mut(BYTES * BLOCK).enumerate() {
+            let mut codes = [0u32; BLOCK];
+            for (code, row) in codes.iter_mut().zip(rows.chunks_exact(BITS * chunks)) {
+                for (plane, table) in lut.iter().enumerate().take(BITS) {
+                    *code |= table[row[plane * chunks + c] as usize];
+                }
+            }
+            for (i, group) in groups.chunks_exact_mut(BLOCK).enumerate() {
+                for (byte, code) in group.iter_mut().zip(&codes) {
+                    *byte = (code >> (8 * i)) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// [`repack_rows`] for the vector-major layouts.
+///
+/// A unit of these layouts holds `unit_groups` consecutive code bytes of each of
+/// a block's vectors, one vector after the other.  Eight dimensions are `BYTES`
+/// consecutive code bytes, so they take one lookup per bit plane and one store,
+/// with no intermediate copy to transpose.
+fn repack_rows_vector_major<const BITS: usize, const BYTES: usize>(
+    packed_rows: &[u8],
+    dim: usize,
+    unit_groups: usize,
+    out: &mut [u8],
+) {
+    let chunks = dim / 8;
+    let chunks_per_unit = unit_groups / BYTES;
+    debug_assert_eq!(chunks % chunks_per_unit, 0);
+    let (unit_len, block_len) = (unit_groups * BLOCK, chunks * BYTES * BLOCK);
+    let lut = extract_lut(BITS);
+    for (rows, block) in packed_rows
+        .chunks(BLOCK * BITS * chunks)
+        .zip(out.chunks_exact_mut(block_len))
+    {
+        for (lane, row) in rows.chunks_exact(BITS * chunks).enumerate() {
+            for (u, unit) in block.chunks_exact_mut(unit_len).enumerate() {
+                let codes = &mut unit[lane * unit_groups..(lane + 1) * unit_groups];
+                for (i, bytes) in codes.chunks_exact_mut(BYTES).enumerate() {
+                    let c = u * chunks_per_unit + i;
+                    let mut acc = 0u32;
+                    for (plane, table) in lut.iter().enumerate().take(BITS) {
+                        acc |= table[row[plane * chunks + c] as usize];
+                    }
+                    bytes.copy_from_slice(&acc.to_le_bytes()[..BYTES]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -573,15 +648,10 @@ pub(crate) fn repack_block_range(
         first_vec <= n_vectors,
         "repack_block_range: block range starts beyond n_vectors"
     );
-    let n_range = end_vec.saturating_sub(first_vec);
-    // Extract only the range's rows (indices relative to the range).
-    let bytes_per_plane = dim / 8;
-    let bytes_per_row = bits * bytes_per_plane;
-    let sub_packed = &packed_codes[first_vec * bytes_per_row..end_vec * bytes_per_row];
-    let codes_flat = extract_codes_flat(sub_packed, n_range, bits, dim);
-    let range_blocks = block_end - block_start;
-    let blocked_size = range_blocks * n_byte_groups * BLOCK;
-    pack_blocked_native!(n_range, range_blocks, bits, n_byte_groups, blocked_size, &codes_flat)
+    let bytes_per_row = bits * (dim / 8);
+    let mut out = vec![0u8; (block_end - block_start) * n_byte_groups * BLOCK];
+    repack_rows(&packed_codes[first_vec * bytes_per_row..end_vec * bytes_per_row], bits, dim, &mut out);
+    out
 }
 
 /// Byte `group` of lane `lane` in the sequential-blocked block starting
@@ -1576,7 +1646,11 @@ mod vector_major_tests {
             (66_000, 2, 256),               // 2-bit above threshold
             (66_000, 3, 192),               // 3-bit above threshold
         ];
-        for (n, bits, dim) in cases {
+        // Every way a width can divide into layout units, or fail to.
+        let small = (2..=4).flat_map(|bits| {
+            (1..=12).flat_map(move |d| [0usize, 1, 31, 32, 33, 97].map(|n| (n, bits, d * 8)))
+        });
+        for (n, bits, dim) in cases.into_iter().chain(small) {
             let packed = local_pseudo_random_packed(n, bits, dim);
             let (par, par_nb) = super::repack(&packed, n, bits, dim);
             let (seq, seq_nb) = repack_serial_reference(&packed, n, bits, dim);
@@ -1612,7 +1686,10 @@ mod vector_major_tests {
             (66_000, 2, 1024),   // 2-bit above threshold
             (66_001, 2, 384),
         ];
-        for (n, bits, dim) in cases {
+        let small = [2usize, 4].into_iter().flat_map(|bits| {
+            (1..=12).flat_map(move |d| [1usize, 31, 32, 33, 97].map(|n| (n, bits, d * 8)))
+        });
+        for (n, bits, dim) in cases.into_iter().chain(small) {
             let packed = local_pseudo_random_packed(n, bits, dim);
             let par = super::planes_repack(&packed, n, bits, dim);
             let seq = super::planes_repack_serial(&packed, n, bits, dim);
@@ -1880,15 +1957,10 @@ pub(crate) fn planes_slot(g: usize, lane: usize) -> usize {
 
 /// Packed bit-plane rows -> (sign region, low region, n_blocks).
 ///
-/// pg_turbovec fork carry #4 (parallel planes cold-open): on a host that
-/// takes the planes layout this, not [`repack`], builds the search cache
-/// at index-open, so carry #3's parallel repack would no longer cover the
-/// cold path. Same construction as carry #3: block `i`'s sign bytes and
-/// low rows depend only on rows `[i*BLOCK, (i+1)*BLOCK)`, so the block
-/// space is split into ranges, each rebuilt by
-/// [`planes_repack_block_range`] and concatenated. BYTE-IDENTICAL to the
-/// serial body (kept as [`planes_repack_serial`], pinned by
-/// `parallel_planes_repack_is_byte_identical_to_serial`).
+/// pg_turbovec fork carries #4 and #12: [`repack`] for the planes layout, in
+/// parallel and straight from the packed rows in the same way.  The bytes are
+/// those of [`planes_repack_serial`], pinned by
+/// `parallel_planes_repack_is_byte_identical_to_serial`.
 pub(crate) fn planes_repack(
     packed_codes: &[u8],
     n_vectors: usize,
@@ -1900,37 +1972,24 @@ pub(crate) fn planes_repack(
     const PAR_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
     const BLOCKS_PER_TASK: usize = 64;
     let n_blocks = n_vectors.div_ceil(BLOCK);
-    if n_vectors * bits * (dim / 8) < PAR_THRESHOLD_BYTES || n_blocks <= BLOCKS_PER_TASK {
-        return planes_repack_serial(packed_codes, n_vectors, bits, dim);
-    }
-    let n_tasks = n_blocks.div_ceil(BLOCKS_PER_TASK);
-    // Write each task's output straight into its slot (as carry #3 does):
-    // block i's sign bytes are `[i*nsg*BLOCK, (i+1)*nsg*BLOCK)` and its
-    // low rows `[i*BLOCK*low_row, ..)`, so the per-task chunks of both
-    // regions are disjoint and in order. A serial concatenation of the
-    // parts instead cost ~100 ms at 1M x 1024-d (measured on Graviton4).
     let nsg = dim / 8;
     let low_row = (bits - 1) * nsg;
+    let packed_codes = &packed_codes[..n_vectors * bits * nsg];
     let mut sign = vec![0u8; n_blocks * nsg * BLOCK];
     let mut low = vec![0u8; n_vectors * low_row];
-    let sign_task = BLOCKS_PER_TASK * nsg * BLOCK;
-    let low_task = BLOCKS_PER_TASK * BLOCK * low_row;
-    sign.par_chunks_mut(sign_task)
-        .zip(low.par_chunks_mut(low_task))
-        .enumerate()
-        .for_each(|(t, (s_out, l_out))| {
-            debug_assert!(t < n_tasks);
-            let start = t * BLOCKS_PER_TASK;
-            let end = ((t + 1) * BLOCKS_PER_TASK).min(n_blocks);
-            let (s, l) = planes_repack_block_range(packed_codes, n_vectors, bits, dim, start, end);
-            debug_assert_eq!((s.len(), l.len()), (s_out.len(), l_out.len()), "planes task {t}");
-            s_out.copy_from_slice(&s);
-            l_out.copy_from_slice(&l);
-        });
+    if packed_codes.len() < PAR_THRESHOLD_BYTES || n_blocks <= BLOCKS_PER_TASK {
+        planes_repack_rows(packed_codes, bits, nsg, &mut sign, &mut low);
+        return (sign, low, n_blocks);
+    }
+    sign.par_chunks_mut(BLOCKS_PER_TASK * nsg * BLOCK)
+        .zip(low.par_chunks_mut(BLOCKS_PER_TASK * BLOCK * low_row))
+        .zip(packed_codes.par_chunks(BLOCKS_PER_TASK * BLOCK * bits * nsg))
+        .for_each(|((sign, low), rows)| planes_repack_rows(rows, bits, nsg, sign, low));
     (sign, low, n_blocks)
 }
 
 /// The upstream (serial) body of [`planes_repack`]; the oracle for carry #4.
+#[cfg(test)]
 pub(crate) fn planes_repack_serial(
     packed_codes: &[u8],
     n_vectors: usize,
@@ -1963,25 +2022,59 @@ pub(crate) fn planes_repack_block_range(
     block_start: usize,
     block_end: usize,
 ) -> (Vec<u8>, Vec<u8>) {
-    let n_byte_groups = dim / 4;
-    let nsg = n_byte_groups / 2;
+    let nsg = dim / 8;
     let first_vec = block_start * BLOCK;
     let end_vec = (block_end * BLOCK).min(n_vectors);
-    let n_range = end_vec.saturating_sub(first_vec);
-    let bytes_per_row = bits * (dim / 8);
-    let sub_packed = &packed_codes[first_vec * bytes_per_row..end_vec * bytes_per_row];
-    if bits != 2 {
-        let range_blocks = block_end - block_start;
-        let (sign_rows, low) = planes_rows_from_packed(sub_packed, n_range, bits, dim);
-        let sign =
-            pack_blocked_native!(n_range, range_blocks, 2, nsg, range_blocks * nsg * BLOCK, &sign_rows);
-        return (sign, low);
-    }
-    let codes_flat = extract_codes_flat(sub_packed, n_range, 2, dim);
-    let (sign_rows, low) = planes_split_rows(&codes_flat, n_byte_groups);
-    let range_blocks = block_end - block_start;
-    let sign = pack_blocked_native!(n_range, range_blocks, 2, nsg, range_blocks * nsg * BLOCK, &sign_rows);
+    let rows = &packed_codes[first_vec * bits * nsg..end_vec * bits * nsg];
+    let mut sign = vec![0u8; (block_end - block_start) * nsg * BLOCK];
+    let mut low = vec![0u8; (end_vec - first_vec) * (bits - 1) * nsg];
+    planes_repack_rows(rows, bits, nsg, &mut sign, &mut low);
     (sign, low)
+}
+
+/// Write packed bit-plane rows into the two zeroed regions, starting at a block
+/// boundary.
+fn planes_repack_rows(packed_rows: &[u8], bits: usize, nsg: usize, sign: &mut [u8], low: &mut [u8]) {
+    if vm8_for(2, nsg) {
+        planes_repack_rows_by::<8>(packed_rows, bits, nsg, sign, low);
+    } else if vector_major_for(2, nsg) {
+        planes_repack_rows_by::<4>(packed_rows, bits, nsg, sign, low);
+    } else {
+        planes_repack_rows_by::<1>(packed_rows, bits, nsg, sign, low);
+        if let Some(to_native) = native_transform(2, nsg) {
+            to_native(sign);
+        }
+    }
+}
+
+/// [`planes_repack_rows`] for a sign region that keeps `UNIT` consecutive code
+/// bytes of a vector together.
+///
+/// A packed row is its bit planes, least significant first, so the low region
+/// takes its head.  Its last `nsg` bytes are the sign region's code bytes.
+fn planes_repack_rows_by<const UNIT: usize>(
+    packed_rows: &[u8],
+    bits: usize,
+    nsg: usize,
+    sign: &mut [u8],
+    low: &mut [u8],
+) {
+    let (row_len, low_row) = (bits * nsg, (bits - 1) * nsg);
+    for ((rows, sign), low) in packed_rows
+        .chunks(BLOCK * row_len)
+        .zip(sign.chunks_exact_mut(nsg * BLOCK))
+        .zip(low.chunks_mut(BLOCK * low_row))
+    {
+        for (row, low) in rows.chunks_exact(row_len).zip(low.chunks_exact_mut(low_row)) {
+            low.copy_from_slice(&row[..low_row]);
+        }
+        for (u, unit) in sign.chunks_exact_mut(UNIT * BLOCK).enumerate() {
+            let at = low_row + u * UNIT;
+            for (codes, row) in unit.chunks_exact_mut(UNIT).zip(rows.chunks_exact(row_len)) {
+                codes.copy_from_slice(&row[at..at + UNIT]);
+            }
+        }
+    }
 }
 
 /// Append `n_new` vectors' packed rows to both regions — the planes form of

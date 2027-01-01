@@ -23,6 +23,12 @@ appears under each surface it touches.
 
 ### Changed (Rust crate)
 
+- **Putting stored codes into the layout that the kernels read is faster**: 4 to
+  8 times for an index with fewer than 32,768 rows, and above that, 1.2 to 3 times
+  at 4 bits and about 20 times at 2 bits.  Each vector's bytes are written in
+  place, without intermediate copies.  The first search of a loaded index does
+  this, and so does a caller that builds an index for one search.  The bytes are
+  the same.  The idea of writing in place comes from `vishwakulkarni/turbovec`.
 - **A 4-bit search with one query, or a few, over a small index is faster.**
   The last batch of queries runs at its own width instead of being padded to
   eight, and a query no longer builds the nibble tables that the permute-dot
