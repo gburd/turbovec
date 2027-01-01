@@ -1289,3 +1289,182 @@ fn a_calibrated_planes_search_on_bunched_data_returns_exact_scores() {
         check(&ix, &base, "after add and remove");
     }
 }
+
+/// A query finds the same rows alone as in a batch, scores included.  PostgreSQL
+/// and most servers search one query at a time, so a difference here is a loss
+/// that a batched recall test does not show.
+#[test]
+fn one_query_alone_finds_the_rows_of_its_batch() {
+    const DIM: usize = 128;
+    if !planes_supported(DIM) {
+        return;
+    }
+    let _on = PlanesOn::new(0);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    for bits in [2usize, 4] {
+        // The larger index is scanned with blocks given up early at small k.
+        for (n, ks) in [(40_000, &[1usize, 10, 100, 1_000][..]), (100_000, &[1, 10, 20][..])] {
+            let mut ix = TurboQuantIndex::new(DIM, bits).unwrap();
+            ix.add(&unit_vectors(n, DIM, 100 + bits as u64));
+            let queries = unit_vectors(12, DIM, 110 + bits as u64);
+            let mask: Vec<bool> = (0..n).map(|i| i % 3 != 0).collect();
+            for &k in ks {
+                for mask in [None, Some(mask.as_slice())] {
+                    let rows = |q: &[f32]| {
+                        let r = pool.install(|| ix.search_with_mask(q, k, mask));
+                        let scores: Vec<u32> = r.scores.iter().map(|s| s.to_bits()).collect();
+                        (r.indices, scores)
+                    };
+                    let batch = rows(&queries);
+                    let (mut ids, mut scores) = (Vec::new(), Vec::new());
+                    for q in queries.chunks(DIM) {
+                        let (i, s) = rows(q);
+                        ids.extend(i);
+                        scores.extend(s);
+                    }
+                    let what = format!("{bits} bits, n {n}, k {k}, masked {}", mask.is_some());
+                    assert_eq!(ids, batch.0, "{what}");
+                    assert_eq!(scores, batch.1, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// aarch64: the kernel that scans a sign plane for one query. It must give
+/// the scores of the plain kernel, which sums as the batch kernel does.
+#[cfg(target_arch = "aarch64")]
+mod paired_sign_kernel {
+    use crate::search::{score_4bit_block_neon, score_sign_block_neon, PairedSignLut};
+    use crate::BLOCK;
+
+    const SCALE: f32 = 0.013;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) % n as u64) as u32
+        }
+    }
+
+    /// Tables whose sub-table `t` goes up to `most(t)`, and reaches it.
+    fn tables(groups: usize, rng: &mut Lcg, most: impl Fn(&mut Lcg) -> u32) -> Vec<u8> {
+        let mut luts = Vec::with_capacity(groups * 32);
+        for _ in 0..groups * 2 {
+            let m = most(rng);
+            let at = luts.len() + rng.below(16) as usize;
+            luts.extend((0..16).map(|_| rng.below(m + 1) as u8));
+            luts[at] = m as u8;
+        }
+        luts
+    }
+
+    fn both(
+        codes: &[u8], luts: &[u8], groups: usize, scales: &[f32], bias: f32, floor: Option<f32>,
+    ) -> ([f32; BLOCK], Option<[f32; BLOCK]>) {
+        let paired = PairedSignLut::new(luts, groups);
+        let (mut want, mut got) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        // SAFETY: one block of `groups * BLOCK` codes, one table per group,
+        // and as many scales as vectors.
+        let kept = unsafe {
+            score_4bit_block_neon(
+                codes, luts, 0, groups, SCALE, bias, scales, 0, scales.len(), &mut want,
+            );
+            score_sign_block_neon(
+                codes, &paired, 0, groups, SCALE, bias, scales, 0, scales.len(), floor, &mut got,
+            )
+        };
+        (want, kept.then_some(got))
+    }
+
+    #[test]
+    fn scores_equal_the_plain_kernel_at_every_width() {
+        let mut rng = Lcg(7);
+        // Around the late groups' lower limit, common widths, and both sides
+        // of one u16 flush.
+        for groups in [1, 2, 7, 8, 15, 16, 17, 32, 48, 96, 97, 192, 255, 256, 257, 300, 384, 512] {
+            for kind in 0..4 {
+                let luts = match kind {
+                    // Every sum as large as it gets: nothing pairs.
+                    0 => vec![127u8; groups * 32],
+                    // Two full pairs' worth is exactly 254, just inside u8.
+                    1 => tables(groups, &mut rng, |r| 63 + r.below(2)),
+                    2 => tables(groups, &mut rng, |r| 20 + r.below(108)),
+                    _ => tables(groups, &mut rng, |_| 0),
+                };
+                let codes: Vec<u8> = (0..groups * BLOCK).map(|_| rng.below(256) as u8).collect();
+                for n in [BLOCK, 20, 1] {
+                    let scales: Vec<f32> = (0..n).map(|i| 0.9 + i as f32 * 0.01).collect();
+                    let (want, got) = both(&codes, &luts, groups, &scales, -3.0, None);
+                    assert_eq!(
+                        got.expect("no floor, so no giving up").map(f32::to_bits),
+                        want.map(f32::to_bits),
+                        "groups={groups} kind={kind} n={n}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_is_given_up_only_without_a_score_above_the_floor() {
+        let mut rng = Lcg(11);
+        let mut given_up = 0;
+        for round in 0..600 {
+            let groups = [8, 16, 32, 96, 256, 300][round % 6];
+            let luts = tables(groups, &mut rng, |r| 20 + r.below(108));
+            let codes: Vec<u8> = (0..groups * BLOCK).map(|_| rng.below(256) as u8).collect();
+            // Every fifth block is the index's last, with fewer vectors.
+            let n = if round % 5 == 0 { 20 } else { BLOCK };
+            let mut scales: Vec<f32> = (0..n).map(|_| rng.below(1000) as f32 / 900.0).collect();
+            // A vector the codebook cannot represent is stored with scale 0.
+            scales[rng.below(n as u32) as usize] = 0.0;
+            // From all lanes positive to all negative.
+            let bias = -(rng.below(groups as u32 * 160) as f32) * SCALE;
+            let (want, _) = both(&codes, &luts, groups, &scales, bias, None);
+            let best = want.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let below = f32::from_bits(if best > 0.0 { best.to_bits() - 1 } else { (-1e-6f32).to_bits() });
+            for floor in [f32::NEG_INFINITY, below, best, best + 0.5, best.abs() * 2.0 + 5.0] {
+                let (_, got) = both(&codes, &luts, groups, &scales, bias, Some(floor));
+                match got {
+                    Some(got) => assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits)),
+                    None => {
+                        assert!(best <= floor, "round {round}: gave up {best} over {floor}");
+                        assert_eq!(n, BLOCK, "round {round}: a partial block is always scored");
+                        given_up += 1;
+                    }
+                }
+            }
+        }
+        assert!(given_up > 300, "only {given_up} blocks given up");
+    }
+
+    /// Every group is read once, against its own codes; no pair can overflow
+    /// a u8; and on tables as wide as a usual query's most groups are paired.
+    #[test]
+    fn pairs_fit_a_byte_and_cover_every_group() {
+        let mut rng = Lcg(13);
+        for groups in [8, 32, 96, 192, 384] {
+            let luts = tables(groups, &mut rng, |r| 12 + r.below(33) + r.below(33) + r.below(32));
+            let paired = PairedSignLut::new(&luts, groups);
+            let mut seen = vec![false; groups];
+            for (at, &offset) in paired.offsets().iter().enumerate() {
+                let g = offset as usize / BLOCK;
+                assert!(!std::mem::replace(&mut seen[g], true), "group {g} twice");
+                assert_eq!(paired.table(at), &luts[g * 32..(g + 1) * 32]);
+            }
+            assert!(seen.iter().all(|&s| s));
+            let size = |at: usize| {
+                let t = paired.table(at);
+                *t[..16].iter().max().unwrap() as u32 + *t[16..].iter().max().unwrap() as u32
+            };
+            let pairs = paired.pair_starts();
+            assert!(pairs.iter().all(|&at| size(at) + size(at + 1) <= 255));
+            // A block of 8 groups is one small window; luck decides there.
+            if groups >= 32 {
+                assert!(pairs.len() * 2 * 10 >= groups * 6, "{} pairs of {groups}", pairs.len());
+            }
+        }
+    }
+}
